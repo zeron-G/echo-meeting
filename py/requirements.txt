@@ -1,13 +1,5 @@
-# STT (OpenAI provider) — py/echo_transcribe.py
-openai>=1.0
+-r requirements-desktop.txt
 
-# Summarization via the vendored llm_engine — py/echo_summarize.py
+# Optional providers supported by the Obsidian plugin.
 claude-agent-sdk>=0.1
 anthropic>=0.40
-httpx>=0.27
-httpx-sse>=0.4
-mcp>=1.0
-
-# Env loading / streaming helpers
-python-dotenv>=1.0
-websockets>=12.0

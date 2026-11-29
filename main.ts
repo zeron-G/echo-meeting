@@ -2,6 +2,7 @@ import {
 	App,
 	FileSystemAdapter,
 	ItemView,
+	Modal,
 	Notice,
 	Plugin,
 	PluginSettingTab,
@@ -10,7 +11,6 @@ import {
 	WorkspaceLeaf,
 	addIcon,
 	normalizePath,
-	requestUrl,
 	moment,
 } from "obsidian";
 
@@ -29,12 +29,19 @@ const ECHO_ICON_SVG = `<g fill="none" stroke="currentColor" stroke-width="8" str
 <path d="M17 24 a28 28 0 0 0 0 38"/>
 </g>`;
 
-type Phase = "idle" | "recording" | "transcribing" | "summarizing" | "done";
+type Phase = "idle" | "starting" | "recording" | "importing" | "transcribing"
+	| "translating" | "summarizing" | "done" | "error";
 import { spawn } from "child_process";
-import { homedir, tmpdir } from "os";
+import { homedir } from "os";
+import { randomUUID } from "crypto";
 import { promises as fsp } from "fs";
 import { join as pathJoin } from "path";
 import * as SpeechSDK from "microsoft-cognitiveservices-speech-sdk";
+import { CAPTURE_WORKLET, LiveSpeech, localSpeech, openAISpeech, runPython } from "./speech";
+import type { PythonCommand } from "./speech";
+import { isMedia, MEDIA_EMBED, MEDIA_FORMATS, noteCaptions, transcript, translateCues, vtt } from "./meeting";
+import type { Cue } from "./meeting";
+import { readEchoEnv } from "./credentials";
 
 /* ------------------------------------------------------------------ */
 /* Settings                                                            */
@@ -47,11 +54,11 @@ interface EchoSettings {
 	noteFolder: string;
 	audioFolder: string;
 	filePrefix: string;
-	/** Whole-file STT provider: openai (cloud, key from env.sh) or local server. */
-	sttProvider: "openai" | "local";
+	/** Whole-file speech provider: on-device, OpenAI, or a compatible server. */
+	sttProvider: "openai" | "local" | "device";
 	/** OpenAI model (provider=openai). Key from env.sh, never persisted here. */
 	openaiModel: string;
-	/** Path to env.sh that exports OPENAI_API_KEY; blank = <vault>/env.sh. */
+	/** Optional vault-level credentials file override. */
 	envPath: string;
 	/** Local batch STT endpoint (whole-file, best quality = large-v3). */
 	sttUrl: string;
@@ -79,22 +86,29 @@ interface EchoSettings {
 	/** Batch mode only: transcribe + summarize automatically on stop. */
 	autoProcess: boolean;
 	summaryModel: string;
+	translationModel: string;
+	languageA: string;
+	languageB: string;
+	reportLanguage: string;
+	whisperLiveModel: string;
+	whisperFileModel: string;
+	openaiLiveModel: string;
 	pythonPath: string;
 	scriptPath: string;
 }
 
 const DEFAULT_SETTINGS: EchoSettings = {
-	mode: "batch",
+	mode: "realtime",
 	noteFolder: "1-EVENT-SPACE/Meeting",
 	audioFolder: "_WorkSpace/AssetStore/Recordings",
 	filePrefix: "meeting",
-	sttProvider: "local",
-	openaiModel: "whisper-1",
+	sttProvider: "device",
+	openaiModel: "gpt-transcribe",
 	envPath: "",
-	sttUrl: "https://stt.jjluo.com/v1/audio/transcriptions",
+	sttUrl: "",
 	sttModel: "whisper-1",
-	sttStreamUrl: "wss://stt.jjluo.com/v1/audio/stream",
-	streamModel: "whisper-large-v3-turbo",
+	sttStreamUrl: "",
+	streamModel: "on-device",
 	inputDeviceId: "",
 	systemDeviceId: "",
 	systemViaWs: false,
@@ -105,12 +119,18 @@ const DEFAULT_SETTINGS: EchoSettings = {
 	diarize: true,
 	reTranscribe: true,
 	autoProcess: true,
-	summaryModel: "opus",
+	summaryModel: "codex/gpt-6.2-sol",
+	translationModel: "codex/gpt-6-luna",
+	languageA: "Simplified Chinese",
+	languageB: "English",
+	reportLanguage: "Simplified Chinese",
+	whisperLiveModel: "small",
+	whisperFileModel: "large-v3-turbo",
+	openaiLiveModel: "gpt-live-transcribe",
 	pythonPath: "",
 	scriptPath: "",
 };
 
-const AUDIO_EMBED_RE = /!\[\[([^\]]+\.(?:webm|ogg|m4a|wav|mp3))\]\]/i;
 const STREAM_SAMPLE_RATE = 16000;
 
 function shQuote(s: string): string {
@@ -146,7 +166,13 @@ export default class EchoMeetingPlugin extends Plugin {
 	// recording (shared)
 	private mediaStream: MediaStream | null = null;
 	private recorder: MediaRecorder | null = null;
-	private chunks: BlobPart[] = [];
+	private recordingFile: TFile | null = null;
+	private recordingNote: TFile | null = null;
+	private writes = Promise.resolve();
+	private writeError: unknown;
+	private busy = false;
+	private disposed = false;
+	private readonly lifetime = new AbortController();
 	private startedAt = 0;
 	private timerId: number | null = null;
 	private statusEl: HTMLElement | null = null;
@@ -157,11 +183,17 @@ export default class EchoMeetingPlugin extends Plugin {
 	private workletNode: AudioWorkletNode | null = null;
 	private srcNode: MediaStreamAudioSourceNode | null = null;
 	private ws: WebSocket | null = null;
-	private finals: string[] = [];
+	private finals: Cue[] = [];
+	private liveSpeech: LiveSpeech | null = null;
+	private liveWarning = "";
+	private translationWarning = "";
+	private liveFailed = false;
+	private queuedTranslations: Cue[] = [];
+	private translationTimer: number | null = null;
+	private translations = Promise.resolve();
 	private partial = "";
-	private lastRenderAt = 0;
 	private liveNote: TFile | null = null;
-	private liveAudioPath = "";
+	private captionWrites = Promise.resolve();
 	private azureRecognizer: SpeechSDK.SpeechRecognizer | SpeechSDK.ConversationTranscriber | null =
 		null;
 	// 2nd Azure recognizer for EchoCapture system audio (the far end)
@@ -173,6 +205,7 @@ export default class EchoMeetingPlugin extends Plugin {
 	private sysWs: WebSocket | null = null;
 	private echoCaptureProc: ReturnType<typeof spawn> | null = null;
 	private activeUseSystem = false;
+	private legacyStart = 0;
 	// dual-source mixing
 	private micStream: MediaStream | null = null;
 	private sysStream: MediaStream | null = null;
@@ -183,7 +216,8 @@ export default class EchoMeetingPlugin extends Plugin {
 	// panel
 	private view: EchoMeetingView | null = null;
 	private phase: Phase = "idle";
-	private lastNotePath = "";
+	private lastNote: TFile | null = null;
+	private progress = "";
 	private lastViewAt = 0;
 	private lastViewPhase: Phase | null = null;
 
@@ -223,15 +257,34 @@ export default class EchoMeetingPlugin extends Plugin {
 
 		this.addCommand({
 			id: "process-current-note",
-			name: "Transcribe + summarize recording in current note",
+			name: "Reprocess the active meeting note or media file",
 			callback: () => void this.processActiveNote(),
 		});
 
+		this.addCommand({
+			id: "import-meeting-media",
+			name: "Import and process a meeting video or audio file",
+			callback: () => this.chooseMedia(),
+		});
+		this.addCommand({
+			id: "play-meeting-captions",
+			name: "Play current meeting with bilingual captions",
+			callback: () => void this.playLastMeeting(this.app.workspace.getActiveFile()),
+		});
+		this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
+			if (file instanceof TFile && isMedia(file.name)) {
+				menu.addItem(item => item.setTitle("Create Echo Meeting report").setIcon(ECHO_ICON)
+					.onClick(() => void this.importVaultMedia(file)));
+			}
+		}));
 		this.addSettingTab(new EchoSettingTab(this.app, this));
 	}
 
 	async onunload() {
+		this.disposed = true;
+		this.lifetime.abort(new Error("Echo Meeting was unloaded."));
 		if (this.isRecording) await this.stopRecording();
+		this.stopTimer();
 		this.teardownStream();
 		this.teardownRealtime();
 	}
@@ -253,12 +306,11 @@ export default class EchoMeetingPlugin extends Plugin {
 		this.updateView();
 	}
 
-	private updateView() {
+	private updateView(force = false) {
 		if (!this.view) return;
-		// Throttle: render immediately on a phase change, else at most ~1.5/s.
-		// (Azure streams many partials/sec; rebuilding the panel each one froze the UI.)
+		// Coalesce frequent speech deltas while rendering phase changes immediately.
 		const now = Date.now();
-		if (this.phase === this.lastViewPhase && now - this.lastViewAt < 650) return;
+		if (!force && this.phase === this.lastViewPhase && now - this.lastViewAt < 250) return;
 		this.lastViewAt = now;
 		this.lastViewPhase = this.phase;
 		this.view.render();
@@ -266,23 +318,22 @@ export default class EchoMeetingPlugin extends Plugin {
 
 	/** Snapshot the panel reads to render itself. */
 	panelSnapshot() {
-		const sttForMode =
-			this.settings.mode === "realtime" ? this.settings.streamModel : this.settings.sttModel;
-		const liveText = [...this.finals, this.partial ? `…${this.partial}` : ""]
-			.filter(Boolean)
-			.join("\n");
+		const batchModel = this.settings.sttProvider === "openai" ? this.settings.openaiModel :
+			this.settings.sttProvider === "device" ? this.settings.whisperFileModel : this.settings.sttModel;
+		const liveModel = this.settings.streamModel === "openai" ? this.settings.openaiLiveModel :
+			this.settings.streamModel === "on-device" ? this.settings.whisperLiveModel : this.settings.streamModel;
 		return {
 			phase: this.phase,
+			busy: this.busy,
 			recording: this.isRecording,
 			seconds: this.isRecording ? Math.round((Date.now() - this.startedAt) / 1000) : 0,
-			mode: this.settings.mode,
-			stt: sttForMode,
-			summaryModel: this.settings.summaryModel,
-			provider: this.settings.sttProvider,
-			noteFolder: this.settings.noteFolder,
-			audioFolder: this.settings.audioFolder,
-			transcript: liveText,
-			notePath: this.liveNote?.path ?? this.lastNotePath,
+			model: this.settings.mode === "realtime" ? liveModel : batchModel,
+			languages: [this.settings.languageA, this.settings.languageB],
+			captions: this.finals.slice(-50),
+			partial: this.partial,
+			progress: this.progress,
+			warning: [this.liveWarning, this.translationWarning].filter(Boolean).join("\n"),
+			notePath: this.lastNote?.path,
 		};
 	}
 
@@ -291,156 +342,199 @@ export default class EchoMeetingPlugin extends Plugin {
 	/* -------------------------------------------------------------- */
 
 	async toggleRecording() {
-		try {
+		if (this.busy || this.disposed) return;
+		await this.runTask(async () => {
 			if (this.isRecording) await this.stopRecording();
 			else await this.startRecording();
-		} catch (err) {
-			console.error("[echo-meeting] recording error", err);
-			new Notice(`Echo: ${this.msg(err)}`);
+		});
+	}
+
+	private async runTask(task: () => Promise<void>) {
+		if (this.busy || this.disposed) return;
+		this.busy = true;
+		this.progress = "";
+		this.updateView(true);
+		try {
+			await task();
+		} catch (error) {
+			this.phase = "error";
+			this.progress = this.msg(error);
+			if (!this.disposed) new Notice("Echo Meeting · " + this.progress);
+		} finally {
+			this.busy = false;
+			this.renderStatus(true);
 		}
 	}
 
 	private async startRecording() {
+		this.phase = "starting";
+		this.resetCaptions();
+		this.updateView(true);
 		this.activeMode = this.settings.mode;
-		this.mediaStream = await this.buildInputStream();
-
-		const mime = this.pickMimeType();
-		this.recorder = new MediaRecorder(
-			this.mediaStream,
-			mime ? { mimeType: mime } : undefined,
-		);
-		this.chunks = [];
-		this.recorder.ondataavailable = (e: BlobEvent) => {
-			if (e.data.size > 0) this.chunks.push(e.data);
-		};
-		this.recorder.start();
-		this.startedAt = Date.now();
-		this.phase = "recording";
-		this.startTimer();
-
-		if (this.activeMode === "realtime") {
-			await this.beginRealtime(mime ? this.extFor(mime) : "webm");
-		} else {
-			new Notice("Echo: recording started");
-		}
-		this.renderStatus();
-	}
-
-	private stopRecording(): Promise<void> {
-		return new Promise((resolve) => {
-			const rec = this.recorder;
-			if (!rec) {
-				resolve();
-				return;
-			}
-			rec.onstop = async () => {
-				this.stopTimer();
-				const blob = new Blob(this.chunks, { type: rec.mimeType || "audio/webm" });
-				const mime = rec.mimeType || "audio/webm";
-				this.teardownStream();
-				try {
-					if (this.activeMode === "realtime") await this.finishRealtime(blob, mime);
-					else await this.persistBatch(blob, mime);
-				} catch (err) {
-					console.error("[echo-meeting] finalize error", err);
-					new Notice(`Echo: ${this.msg(err)}`);
-				}
-				this.renderStatus();
-				resolve();
-			};
-			rec.stop();
-			// Stop streaming graph immediately; keep ws open briefly for trailing finals.
-			this.stopAudioGraph();
-		});
-	}
-
-	/* -------------------------------------------------------------- */
-	/* Batch mode                                                     */
-	/* -------------------------------------------------------------- */
-
-	private async persistBatch(blob: Blob, mime: string) {
-		const { note, audioPath, base } = await this.saveAudioAndNote(blob, mime);
-		new Notice(`Echo: saved → ${base}.md`);
-		await this.openNote(note);
-		if (this.settings.autoProcess) {
-			await this.process(note, blob, this.basename(audioPath));
-		}
-	}
-
-	/* -------------------------------------------------------------- */
-	/* Realtime mode                                                  */
-	/* -------------------------------------------------------------- */
-
-	private async beginRealtime(ext: string) {
-		// Create the note up front so the live transcript has a home.
-		const ts = moment();
-		const base = `${ts.format("YYYY-MM-DD-HHmm")}-${this.settings.filePrefix}`;
-		await this.ensureFolder(this.settings.audioFolder);
-		await this.ensureFolder(this.settings.noteFolder);
-		this.liveAudioPath = normalizePath(`${this.settings.audioFolder}/${base}.${ext}`);
-		const notePath = normalizePath(`${this.settings.noteFolder}/${base}.md`);
-		this.liveNote = await this.app.vault.create(
-			notePath,
-			this.noteMarkdown(ts, this.liveAudioPath),
-		);
-		this.lastNotePath = this.liveNote.path;
-		this.updateView();
-		await this.openNote(this.liveNote);
-
-		this.finals = [];
-		this.partial = "";
-
 		try {
-			if (this.settings.streamModel === "azure-direct") {
-				// Decide whether to capture system audio (the far end).
-				let useSystem = this.settings.systemViaWs;
-				if (this.settings.autoByOutput) {
-					const phones = await this.isHeadphoneOutput();
-					useSystem = phones;
-					new Notice(
-						phones
-							? "Echo: 🎧 耳机 → 抓系统声(EchoCapture)"
-							: "Echo: 🔈 外放 → 只用麦克风",
-					);
-				}
-				this.activeUseSystem = useSystem;
-				if (useSystem && this.settings.autoEchoCapture) {
-					await this.spawnEchoCapture(this.wsPort());
-				}
-				await this.startAzure();
-				if (useSystem) await this.startAzureSystemWs();
-				new Notice("Echo: live (Azure direct · en/zh auto)");
-			} else {
-				await this.openStream();
-				new Notice("Echo: live recording (realtime)");
+			this.mediaStream = await this.buildInputStream();
+			this.lifetime.signal.throwIfAborted();
+			const mime = this.pickMimeType();
+			const recorder = new MediaRecorder(this.mediaStream, mime ? { mimeType: mime } : undefined);
+			const name = this.meetingName();
+			await this.ensureFolder(this.settings.audioFolder);
+			const audioPath = normalizePath(this.settings.audioFolder + "/" + name + "." + this.extFor(recorder.mimeType || mime || "audio/webm"));
+			const audio = await this.app.vault.createBinary(audioPath, new ArrayBuffer(0));
+			const note = await this.createMeetingNote(audio, name);
+			this.recordingFile = audio;
+			this.recordingNote = note;
+			this.writes = Promise.resolve();
+			this.writeError = undefined;
+			this.recorder = recorder;
+			recorder.ondataavailable = (event: BlobEvent) => {
+				if (!event.data.size) return;
+				this.writes = this.writes.then(async () => {
+					if (!this.writeError) await this.appendMedia(audio, await event.data.arrayBuffer());
+				}).catch(error => {
+					this.writeError = error;
+					new Notice("Echo Meeting could not write recording audio. " + this.msg(error));
+					if (!this.busy && this.isRecording) void this.toggleRecording();
+				});
+			};
+			recorder.start(1000);
+			this.startedAt = Date.now();
+			this.phase = "recording";
+			recorder.onstop = () => {
+				// Devices can end the stream without a click on Stop.
+				if (!this.disposed) void this.runTask(() => this.finalizeRecording());
+			};
+			this.startTimer();
+			this.renderStatus(true);
+			if (this.activeMode === "realtime") await this.beginRealtime(note);
+			if (recorder.state === "inactive" && this.recordingNote) await this.finalizeRecording();
+		} catch (error) {
+			this.teardownStream();
+			this.teardownRealtime();
+			throw error;
+		}
+	}
+
+	private async stopRecording() {
+		const recorder = this.recorder;
+		if (!recorder || recorder.state === "inactive") return;
+		await new Promise<void>(resolve => {
+			recorder.onstop = () => resolve();
+			recorder.stop();
+		});
+		await this.finalizeRecording();
+	}
+
+	private async finalizeRecording() {
+		this.stopTimer();
+		this.stopAudioGraph();
+		this.teardownStream();
+		await this.writes;
+		const note = this.recordingNote;
+		const audio = this.recordingFile;
+		this.recordingFile = null;
+		this.recordingNote = null;
+		if (!note || !audio) return;
+		this.phase = "transcribing";
+		this.progress = "Saving captions";
+		this.updateView(true);
+		try {
+			if (this.activeMode === "realtime" && !this.disposed) {
+				await this.finishRealtime();
+				if (this.finals.length) await this.saveCaptions(note, this.finals);
 			}
-		} catch (err) {
-			new Notice(
-				`Echo: live unavailable (${this.msg(err)}) — recording; will transcribe on stop`,
-			);
+			if (this.writeError) throw this.writeError;
+			if (this.disposed) return;
+			if (this.activeMode === "realtime") {
+				const batch = !this.finals.length || (!this.activeUseSystem && (this.settings.reTranscribe || this.liveFailed));
+				if (batch) await this.process(note, audio, this.finals);
+				else await this.finishReport(note, this.finals);
+			} else if (this.settings.autoProcess) {
+				await this.process(note, audio);
+			} else {
+				this.phase = "done";
+				this.progress = "Recording saved";
+			}
+		} finally {
+			this.liveNote = null;
+			this.activeUseSystem = false;
 			this.teardownRealtime();
 		}
+	}
+
+	private resetCaptions() {
+		this.finals = [];
+		this.partial = "";
+		this.liveWarning = "";
+		this.translationWarning = "";
+		this.liveFailed = false;
+		this.legacyStart = 0;
+		this.queuedTranslations = [];
+	}
+
+	private async beginRealtime(note: TFile) {
+		this.liveNote = note;
+		try {
+			if (this.settings.streamModel === "azure-direct") {
+				let useSystem = this.settings.systemViaWs;
+				if (this.settings.autoByOutput && process.platform === "darwin") useSystem = await this.isHeadphoneOutput();
+				this.activeUseSystem = useSystem;
+				if (useSystem && this.settings.autoEchoCapture) await this.spawnEchoCapture(this.wsPort());
+				await this.startAzure();
+				if (useSystem) await this.startAzureSystemWs();
+			} else if (this.settings.streamModel === "on-device" || this.settings.streamModel === "openai") {
+				await this.startSpeechCapture();
+			} else {
+				await this.openStream();
+			}
+		} catch (error) {
+			this.onLiveError(error);
+			this.teardownRealtime();
+		}
+	}
+
+	private onLiveError(error: unknown) {
+		if (this.disposed) return;
+		this.liveFailed = true;
+		this.liveWarning = "Live captions paused. " + this.msg(error);
+		this.partial = "";
+		this.updateView(true);
+	}
+
+	private async startSpeechCapture() {
+		const env = await this.readEnv();
+		const openAI = this.settings.streamModel === "openai";
+		const key = env.OPENAI_API_KEY;
+		if (openAI && !key) throw new Error("Set OPENAI_API_KEY or choose On-device Whisper.");
+		const sampleRate = openAI ? 24000 : 16000;
+		const ctx = new AudioContext({ sampleRate });
+		this.audioCtx = ctx;
+		const url = URL.createObjectURL(new Blob([CAPTURE_WORKLET], { type: "text/javascript" }));
+		try {
+			await ctx.audioWorklet.addModule(url);
+		} finally {
+			URL.revokeObjectURL(url);
+		}
+		await ctx.resume();
+		const source = ctx.createMediaStreamSource(this.mediaStream as MediaStream);
+		const node = new AudioWorkletNode(ctx, "echo-frames", { channelCount: 1, channelCountMode: "explicit" });
+		const engine = openAI
+			? openAISpeech(key, this.settings.openaiLiveModel, text => { this.partial = text; this.updateView(); })
+			: localSpeech(this.pythonCommand("echo_pipeline.py", env), this.settings.whisperLiveModel);
+		const speech = new LiveSpeech(engine, sampleRate, (Date.now() - this.startedAt) / 1000,
+			cues => this.onCues(cues), error => this.onLiveError(error));
+		this.liveSpeech = speech;
+		node.port.onmessage = (event: MessageEvent<ArrayBuffer>) => speech.push(event.data);
+		this.srcNode = source;
+		this.workletNode = node;
+		source.connect(node).connect(ctx.destination);
 	}
 
 	/* -------------------------------------------------------------- */
 	/* Azure Speech SDK — direct (bypasses the server relay)          */
 	/* -------------------------------------------------------------- */
 
-	/** Parse `export KEY="value"` lines from the configured env.sh. */
-	private async readEnv(): Promise<Record<string, string>> {
-		const out: Record<string, string> = {};
-		try {
-			const txt = await fsp.readFile(this.envFile(), "utf8");
-			for (const line of txt.split("\n")) {
-				const m = line.match(
-					/^\s*export\s+([A-Z0-9_]+)=(?:"([^"]*)"|'([^']*)'|([^\s#]*))/,
-				);
-				if (m) out[m[1]] = m[2] ?? m[3] ?? m[4] ?? "";
-			}
-		} catch {
-			/* no env file */
-		}
-		return out;
+	private readEnv() {
+		return readEchoEnv(this.envFile());
 	}
 
 	private async startAzure() {
@@ -547,11 +641,9 @@ export default class EchoMeetingPlugin extends Plugin {
 	}
 
 	private onAzureFinal(text: string, tag: string) {
-		const elapsed = this.startedAt ? Math.round((Date.now() - this.startedAt) / 1000) : 0;
-		this.finals.push(`[${this.fmtDuration(elapsed)}] ${tag}${text}`);
-		this.partial = "";
-		void this.renderLiveTranscript();
-		this.renderStatus();
+		const end = Math.max(0.1, (Date.now() - this.startedAt) / 1000);
+		this.onCues([{ start: this.legacyStart, end, text, speaker: tag.trim() }]);
+		this.legacyStart = end;
 	}
 
 	/* -------------------------------------------------------------- */
@@ -781,7 +873,9 @@ export default class EchoMeetingPlugin extends Plugin {
 		ws.binaryType = "arraybuffer";
 		this.ws = ws;
 		ws.onmessage = (ev) => this.onStreamMessage(ev);
-		ws.onerror = () => console.error("[echo-meeting] ws error");
+		ws.onclose = () => {
+			if (this.ws === ws && this.isRecording) this.onLiveError(new Error("The speech WebSocket closed."));
+		};
 
 		await new Promise<void>((resolve, reject) => {
 			const to = window.setTimeout(() => reject(new Error("ws timeout")), 5000);
@@ -814,377 +908,357 @@ export default class EchoMeetingPlugin extends Plugin {
 		this.workletNode = node;
 	}
 
-	private onStreamMessage(ev: MessageEvent) {
+	private onStreamMessage(event: MessageEvent) {
 		let data: { text?: string; is_final?: boolean };
 		try {
-			data = JSON.parse(typeof ev.data === "string" ? ev.data : "");
+			data = JSON.parse(typeof event.data === "string" ? event.data : "");
 		} catch {
 			return;
 		}
-		const text = (data.text ?? "").trim();
+		const text = data.text?.trim();
 		if (!text) return;
-		if (data.is_final) {
-			// Only finalized sentences are written to the note file (low churn);
-			// the panel shows the live in-progress words without any file writes.
-			this.finals.push(text);
-			this.partial = "";
-			void this.renderLiveTranscript();
-		} else {
-			this.partial = text; // panel-only; no file write
+		if (data.is_final) this.onAzureFinal(text, "");
+		else {
+			this.partial = text;
+			this.renderStatus();
+		}
+	}
+
+	private onCues(cues: Cue[]) {
+		if (this.disposed || !this.liveNote || !cues.length) return;
+		this.finals.push(...cues);
+		this.partial = "";
+		this.queuedTranslations.push(...cues);
+		this.checkpointLive();
+		if (this.translationTimer === null) {
+			this.translationTimer = window.setTimeout(() => this.flushTranslations(), 400);
 		}
 		this.renderStatus();
 	}
 
-	private async renderLiveTranscript() {
-		if (!this.liveNote) return;
-		// Wrap the transcript in a foldable Obsidian callout so it stays compact
-		// in the note (collapse to one line; expand to read). Watch it live in
-		// the side panel instead.
-		const body = this.finals.length
-			? `> [!quote]- Live transcript (${this.finals.length} lines)\n` +
-				this.finals.map((l) => `> ${l}`).join("\n")
-			: "_listening…_";
-		await this.writeSection(this.liveNote, "Transcript", body);
+	private checkpointLive() {
+		const note = this.liveNote;
+		if (!note) return;
+		this.captionWrites = this.captionWrites.then(async () => {
+			await this.writeSection(note, "Transcript", noteCaptions(this.finals));
+		}).catch(error => this.onLiveError(error));
 	}
 
-	private async finishRealtime(blob: Blob, mime: string) {
-		if (this.azureRecognizer) {
-			// Stop Azure; give trailing `recognized` events a moment to land.
+	private flushTranslations() {
+		if (this.translationTimer !== null) window.clearTimeout(this.translationTimer);
+		this.translationTimer = null;
+		this.translations = this.translations.then(async () => {
+			while (this.queuedTranslations.length && !this.disposed) {
+				const cues = this.queuedTranslations.splice(0, 10);
+				try {
+					await this.translate(cues, 18000);
+					this.translationWarning = "";
+					this.checkpointLive();
+					this.updateView(true);
+				} catch (error) {
+					this.translationWarning = "Live translation delayed. " + this.msg(error);
+					this.queuedTranslations = [];
+					this.updateView(true);
+				}
+			}
+		});
+	}
+
+	private async finishRealtime() {
+		if (this.liveSpeech) {
+			await this.liveSpeech.finish();
+			this.liveSpeech = null;
+		} else if (this.azureRecognizer) {
 			this.stopAzure();
 			await this.delay(900);
-		} else if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-			// Server WS: signal end so it flushes a final is_final + done.
+		} else if (this.ws?.readyState === WebSocket.OPEN) {
 			try {
 				this.ws.send("END");
-			} catch {
-				/* noop */
+				await this.delay(2500);
+			} catch (error) {
+				this.onLiveError(error);
 			}
-			await this.delay(2500);
 		}
 		this.teardownRealtime();
-
-		// Save the full audio next to the note created at start.
-		const buf = await blob.arrayBuffer();
-		if (this.liveAudioPath) {
-			await this.app.vault.createBinary(this.liveAudioPath, buf).catch(() => {
-				/* if it somehow exists, ignore */
-			});
-		}
-		const note = this.liveNote;
-		await this.renderLiveTranscript();
-
-		if (!note) return;
-
-		// With EchoCapture on, the LIVE transcript already has BOTH sides
-		// (🎙️ you + 🔊 them, timestamped). The mic-only batch would LOSE the far
-		// end, so keep the live transcript. Otherwise re-transcribe clean.
-		const haveLive = this.finals.length > 0;
-		const keepLive = this.settings.systemViaWs && haveLive;
-		if (!keepLive && (this.settings.reTranscribe || !haveLive)) {
-			this.phase = "transcribing";
-			this.updateView();
-			new Notice("Echo: finalizing transcript (large-v3)…");
-			try {
-				const clean = await this.transcribe(blob, this.basename(this.liveAudioPath));
-				if (clean) await this.writeSection(note, "Transcript", clean);
-			} catch (err) {
-				new Notice(`Echo: final transcription failed — ${this.msg(err)}`);
-			}
-		}
-
-		// Summarize from whatever transcript we now have.
-		await this.summarizeNote(note);
-		this.liveNote = null;
-		this.liveAudioPath = "";
+		this.partial = "";
+		this.flushTranslations();
+		await this.translations;
+		await this.captionWrites;
 	}
 
-	/* -------------------------------------------------------------- */
-	/* STT + summary (shared)                                         */
-	/* -------------------------------------------------------------- */
+	chooseMedia() {
+		if (this.busy || this.isRecording || this.disposed) return;
+		const input = document.createElement("input");
+		input.type = "file";
+		input.accept = MEDIA_FORMATS.split(",").map(extension => "." + extension).join(",");
+		input.addEventListener("change", () => {
+			const file = input.files?.[0];
+			if (file) void this.runTask(() => this.importMedia(file));
+		}, { once: true });
+		input.click();
+	}
+
+	private async importMedia(file: File) {
+		if (this.isRecording) return;
+		if (!file.size || !isMedia(file.name)) throw new Error("Choose a supported audio or video file.");
+		this.resetCaptions();
+		this.phase = "importing";
+		this.updateView(true);
+		const name = this.meetingName();
+		await this.ensureFolder(this.settings.audioFolder);
+		const ext = file.name.split(".").pop()?.toLowerCase();
+		const path = normalizePath(this.settings.audioFolder + "/" + name + "." + ext);
+		const media = await this.app.vault.createBinary(path, new ArrayBuffer(0));
+		try {
+			const size = 4 * 1024 * 1024;
+			for (let position = 0; position < file.size; position += size) {
+				this.lifetime.signal.throwIfAborted();
+				await this.appendMedia(media, await file.slice(position, position + size).arrayBuffer());
+				this.progress = Math.min(100, Math.round(100 * (position + size) / file.size)) + "%";
+				this.updateView();
+			}
+		} catch (error) {
+			await this.app.vault.delete(media);
+			throw error;
+		}
+		const note = await this.createMeetingNote(media, name, file.name);
+		await this.process(note, media);
+	}
+
+	private async importVaultMedia(media: TFile) {
+		if (this.isRecording) return;
+		await this.runTask(async () => {
+			this.resetCaptions();
+			const note = await this.createMeetingNote(media, this.meetingName(), media.name);
+			await this.process(note, media);
+		});
+	}
+
+	private async appendMedia(file: TFile, data: ArrayBuffer) {
+		const vault = this.app.vault;
+		if (typeof vault.appendBinary === "function") {
+			await vault.appendBinary(file, data);
+			return;
+		}
+		const adapter = vault.adapter;
+		if (!(adapter instanceof FileSystemAdapter)) throw new Error("Recording requires a desktop file-system vault.");
+		await fsp.appendFile(adapter.getFullPath(file.path), Buffer.from(data));
+	}
 
 	private async processActiveNote() {
-		const note = this.app.workspace.getActiveFile();
-		if (!note) {
-			new Notice("Echo: no active note");
+		if (this.isRecording || this.busy) return;
+		const file = this.app.workspace.getActiveFile();
+		if (!file) {
+			new Notice("Select a meeting note, audio file, or video file.");
 			return;
 		}
-		try {
-			const { blob, name } = await this.audioFromNote(note);
-			await this.process(note, blob, name);
-		} catch (err) {
-			console.error("[echo-meeting] process error", err);
-			new Notice(`Echo: ${this.msg(err)}`);
+		if (isMedia(file.name)) {
+			await this.importVaultMedia(file);
+			return;
 		}
+		await this.runTask(async () => {
+			this.resetCaptions();
+			await this.process(file, await this.mediaFromNote(file));
+		});
 	}
 
-	private async process(note: TFile, blob: Blob, filename: string) {
+	private async process(note: TFile, media: TFile, fallback: Cue[] = []) {
+		this.lastNote = note;
 		this.phase = "transcribing";
-		this.updateView();
-		new Notice("Echo: transcribing…");
-		let transcript: string;
+		this.progress = media.name;
+		this.updateView(true);
+		const cues: Cue[] = [];
 		try {
-			transcript = await this.transcribe(blob, filename);
-		} catch (err) {
-			new Notice(`Echo: transcription failed — ${this.msg(err)}`);
-			this.phase = "done";
-			this.updateView();
+			await this.transcribeMedia(media, cues);
+		} catch (error) {
+			if (this.disposed) throw error;
+			this.liveWarning = "File transcription stopped. " + this.msg(error);
+			if (fallback.length) {
+				await this.finishReport(note, fallback);
+				return;
+			}
+			if (cues.length) {
+				this.finals = cues;
+				await this.saveCaptions(note, cues);
+			}
+			throw error;
+		}
+		if (!cues.length && fallback.length) {
+			this.liveWarning = "File transcription returned no speech. The report uses live captions.";
+			await this.finishReport(note, fallback);
 			return;
 		}
-		await this.writeSection(note, "Transcript", transcript || "_(empty)_");
-		if (!transcript) {
-			this.phase = "done";
-			this.updateView();
-			return;
-		}
-		await this.summarizeNote(note, transcript);
+		await this.finishReport(note, cues);
 	}
 
-	private async summarizeNote(note: TFile, transcript?: string) {
-		const text = transcript ?? this.sectionBody(await this.app.vault.read(note), "Transcript");
-		if (!text || text.startsWith("_")) {
-			this.phase = "done";
-			this.updateView();
-			return; // nothing real to summarize
-		}
-		this.phase = "summarizing";
-		this.updateView();
-		new Notice("Echo: summarizing…");
-		try {
-			const summary = await this.summarize(text);
-			await this.writeSection(note, "Summary", summary);
-			new Notice("Echo: transcript + summary ready ✅");
-		} catch (err) {
-			new Notice(`Echo: summary failed — ${this.msg(err)}`);
-		}
-		// Auto-title the note from the transcript.
-		try {
-			const title = await this.titleOf(text);
-			if (title) await this.retitleNote(note, title);
-		} catch (err) {
-			console.error("[echo-meeting] title failed", err);
-		}
-		this.phase = "done";
-		this.updateView();
-	}
-
-	private async transcribe(blob: Blob, filename: string): Promise<string> {
-		if (this.settings.sttProvider === "openai") {
-			return this.transcribeOpenAI(blob, filename);
-		}
-		// Use requestUrl (main-process) not fetch — the renderer's fetch is
-		// blocked by CORS since the STT server sends no Access-Control headers.
-		const boundary = `----echo${Math.random().toString(16).slice(2)}`;
-		const enc = new TextEncoder();
-		const pre = enc.encode(
-			`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
-				`Content-Type: application/octet-stream\r\n\r\n`,
-		);
-		const post = enc.encode(
-			`\r\n--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\n` +
-				`${this.settings.sttModel}\r\n--${boundary}--\r\n`,
-		);
-		const audio = new Uint8Array(await blob.arrayBuffer());
-		const body = new Uint8Array(pre.length + audio.length + post.length);
-		body.set(pre, 0);
-		body.set(audio, pre.length);
-		body.set(post, pre.length + audio.length);
-
-		const res = await requestUrl({
-			url: this.settings.sttUrl,
-			method: "POST",
-			contentType: `multipart/form-data; boundary=${boundary}`,
-			body: body.buffer,
-			throw: false,
-		});
-		if (res.status < 200 || res.status >= 300) throw new Error(`STT ${res.status}`);
-		return ((res.json as { text?: string })?.text ?? "").trim();
-	}
-
-	/** OpenAI batch: write blob to a temp file, run echo_transcribe.py with the
-	 *  key sourced from env.sh by bash (never persisted by the plugin). */
-	private async transcribeOpenAI(blob: Blob, filename: string): Promise<string> {
-		const safe = filename.replace(/[^\w.\-]/g, "_") || "audio.webm";
-		const tmp = pathJoin(tmpdir(), `echo-${Date.now()}-${safe}`);
-		await fsp.writeFile(tmp, Buffer.from(await blob.arrayBuffer()));
-		try {
-			return await this.runPythonEnv("echo_transcribe.py", [
-				tmp,
-				"--model",
-				this.settings.openaiModel,
-			]);
-		} finally {
-			await fsp.unlink(tmp).catch(() => undefined);
-		}
-	}
-
-	/** Spawn a bundled Python script with env.sh sourced first (for secrets). */
-	private runPythonEnv(scriptName: string, args: string[]): Promise<string> {
-		return new Promise((resolve, reject) => {
-			const py = this.settings.pythonPath || `${this.pluginDir()}/py/.venv/bin/python`;
-			const script = `${this.pluginDir()}/py/${scriptName}`;
-			const inner = [py, script, ...args].map(shQuote).join(" ");
-			const proc = spawn("bash", [
-				"-c",
-				`source ${shQuote(this.envFile())} >/dev/null 2>&1; ${inner}`,
-			]);
-			let out = "";
-			let err = "";
-			proc.stdout.on("data", (d: Buffer) => (out += d.toString()));
-			proc.stderr.on("data", (d: Buffer) => (err += d.toString()));
-			proc.on("error", reject);
-			proc.on("close", (code: number) =>
-				code === 0 ? resolve(out.trim()) : reject(new Error(err.trim() || `python exited ${code}`)),
-			);
-		});
-	}
-
-	private vaultBase(): string {
+	private async transcribeMedia(media: TFile, cues: Cue[]) {
 		const adapter = this.app.vault.adapter;
-		return adapter instanceof FileSystemAdapter ? adapter.getBasePath() : "";
+		if (!(adapter instanceof FileSystemAdapter)) throw new Error("Meeting media requires a desktop file-system vault.");
+		const s = this.settings;
+		const model = s.sttProvider === "device" ? s.whisperFileModel :
+			s.sttProvider === "openai" ? s.openaiModel : s.sttModel;
+		const args = [adapter.getFullPath(media.path), "--provider", s.sttProvider, "--model", model];
+		if (s.sttProvider === "local") args.push("--endpoint", s.sttUrl);
+		await runPython(this.pythonCommand("echo_pipeline.py", await this.readEnv()), args, this.lifetime.signal, "", event => {
+			if (event.cues) cues.push(...event.cues);
+			if (event.processed !== undefined) {
+				this.progress = fmtSec(Math.floor(event.processed)) + " processed";
+				this.updateView();
+			}
+		});
+	}
+
+	private async finishReport(note: TFile, cues: Cue[]) {
+		cues.sort((a, b) => a.start - b.start);
+		this.finals = cues;
+		if (!cues.length) {
+			this.phase = "done";
+			this.progress = "No speech detected";
+			await this.writeSection(note, "Transcript", "_No speech detected._");
+			await this.writeReport(note, "_No speech detected._");
+			return;
+		}
+		await this.saveCaptions(note, cues);
+		const pending = cues.filter(cue => !cue.translation);
+		this.translationWarning = "";
+		this.phase = "translating";
+		for (let offset = 0; offset < pending.length; offset += 16) {
+			const batch = pending.slice(offset, offset + 16);
+			this.progress = (offset + 1) + "–" + (offset + batch.length) + " of " + pending.length + " captions";
+			this.updateView(true);
+			try {
+				await this.translate(batch, 55000);
+			} catch (error) {
+				this.translationWarning = "Translation incomplete. " + this.msg(error);
+				break;
+			}
+		}
+		await this.saveCaptions(note, cues);
+
+		this.phase = "summarizing";
+		this.progress = "Writing report";
+		this.updateView(true);
+		await this.writeReport(note, await this.runText([
+			"--model", this.settings.summaryModel, "--language", this.settings.reportLanguage,
+		], transcript(cues), 20 * 60 * 1000));
+		this.phase = "done";
+		this.progress = this.translationWarning ? "Report saved with partial subtitles" : "Report and captions saved";
+	}
+
+	private translate(cues: Cue[], timeout: number) {
+		const s = this.settings;
+		return translateCues(cues, (args, input) => this.runText(args, input, timeout),
+			s.translationModel, s.languageA, s.languageB);
+	}
+
+	private async runText(args: string[], input: string, timeout: number) {
+		const control = new AbortController();
+		const abort = () => control.abort(this.lifetime.signal.reason);
+		const timer = window.setTimeout(() => control.abort(new Error("Text model request timed out.")), timeout);
+		this.lifetime.signal.addEventListener("abort", abort, { once: true });
+		if (this.lifetime.signal.aborted) abort();
+		try {
+			const command = this.pythonCommand("echo_summarize.py", await this.readEnv());
+			// Older custom summary scripts remain usable for report generation.
+			if (!args.includes("--translate") && this.settings.scriptPath) {
+				command.script = this.settings.scriptPath;
+				args = args.slice(0, 2);
+			}
+			return await runPython(command, args, control.signal, input);
+		} finally {
+			window.clearTimeout(timer);
+			this.lifetime.signal.removeEventListener("abort", abort);
+		}
+	}
+
+	private pythonCommand(script: string, env: NodeJS.ProcessEnv): PythonCommand {
+		const bundled = process.platform === "win32" ? "Scripts/python.exe" : "bin/python";
+		return {
+			executable: this.settings.pythonPath || pathJoin(this.pluginDir(), "py", ".venv", bundled),
+			script: pathJoin(this.pluginDir(), "py", script),
+			env,
+		};
 	}
 
 	private envFile(): string {
-		return this.settings.envPath || `${this.vaultBase()}/env.sh`;
+		const adapter = this.app.vault.adapter;
+		return this.settings.envPath || pathJoin(adapter instanceof FileSystemAdapter ? adapter.getBasePath() : "", "env.sh");
 	}
 
-	private runSummarizer(transcript: string, args: string[]): Promise<string> {
-		return new Promise((resolve, reject) => {
-			const py = this.settings.pythonPath || `${this.pluginDir()}/py/.venv/bin/python`;
-			const script = this.settings.scriptPath || `${this.pluginDir()}/py/echo_summarize.py`;
-			const proc = spawn(py, [script, ...args]);
-			let out = "";
-			let err = "";
-			proc.stdout.on("data", (d: Buffer) => (out += d.toString()));
-			proc.stderr.on("data", (d: Buffer) => (err += d.toString()));
-			proc.on("error", reject);
-			proc.on("close", (code: number) => {
-				if (code === 0) resolve(out.trim());
-				else reject(new Error(err.trim() || `python exited ${code}`));
-			});
-			proc.stdin.write(transcript);
-			proc.stdin.end();
-		});
+	private meetingName(): string {
+		const prefix = this.settings.filePrefix.replace(/[^\p{L}\p{N}_-]+/gu, "-").slice(0, 40) || "meeting";
+		return moment().format("YYYY-MM-DD-HHmmss") + "-" + prefix + "-" + randomUUID().slice(0, 6);
 	}
 
-	private summarize(transcript: string): Promise<string> {
-		return this.runSummarizer(transcript, ["--model", this.settings.summaryModel]);
-	}
-
-	private titleOf(transcript: string): Promise<string> {
-		return this.runSummarizer(transcript, ["--title", "--model", "haiku"]);
-	}
-
-	/** Rename the note + update its # heading + frontmatter title from the transcript. */
-	private async retitleNote(note: TFile, title: string) {
-		const clean = title.replace(/["'“”‘’]/g, "").replace(/\.$/, "").trim();
-		if (!clean) return;
-		await this.app.vault.process(note, (data) => {
-			let out = data.replace(/^#\s+.*$/m, `# ${clean}`);
-			out = /^title:/m.test(out)
-				? out.replace(/^title:.*$/m, `title: ${clean}`)
-				: out.replace(/^---\n/, `---\ntitle: ${clean}\n`);
-			return out;
-		});
-		const safe = clean.replace(/[\\/:*?"<>|#^[\]]/g, "").trim().slice(0, 60);
-		const prefix = note.basename.replace(/-meeting$/, "");
-		const dir = note.parent?.path ?? this.settings.noteFolder;
-		const newPath = normalizePath(`${dir}/${prefix} ${safe}.md`);
-		if (newPath !== note.path) {
-			await this.app.fileManager
-				.renameFile(note, newPath)
-				.catch((e) => console.error("[echo-meeting] rename failed", e));
-		}
-	}
-
-	/* -------------------------------------------------------------- */
-	/* Note helpers                                                   */
-	/* -------------------------------------------------------------- */
-
-	private async saveAudioAndNote(
-		blob: Blob,
-		mime: string,
-	): Promise<{ note: TFile; audioPath: string; base: string }> {
-		const ts = moment();
-		const base = `${ts.format("YYYY-MM-DD-HHmm")}-${this.settings.filePrefix}`;
-		const ext = this.extFor(mime);
-		await this.ensureFolder(this.settings.audioFolder);
+	private async createMeetingNote(media: TFile, name: string, title?: string): Promise<TFile> {
 		await this.ensureFolder(this.settings.noteFolder);
-		const audioPath = normalizePath(`${this.settings.audioFolder}/${base}.${ext}`);
-		await this.app.vault.createBinary(audioPath, await blob.arrayBuffer());
-		const note = await this.app.vault.create(
-			normalizePath(`${this.settings.noteFolder}/${base}.md`),
-			this.noteMarkdown(ts, audioPath),
-		);
-		this.lastNotePath = note.path;
-		return { note, audioPath, base };
+		const now = moment();
+		const clean = title?.replace(/[\r\n<>#\[\]]/g, " ").trim();
+		const content = [
+			"---", "type: meeting", "created: " + now.format(), "tags: [meeting]", "source: echo-meeting", "---", "",
+			"# " + (clean || ("Meeting · " + now.format("YYYY-MM-DD HH:mm"))), "",
+			"## Recording", "![[" + media.path + "]]", "",
+			"## Transcript", "_Pending._", "",
+			"## Meeting report", "_Pending._", "",
+		].join("\n");
+		const path = normalizePath(this.settings.noteFolder + "/" + name + ".md");
+		const note = await this.app.vault.create(path, content);
+		this.lastNote = note;
+		return note;
 	}
 
-	private noteMarkdown(ts: moment.Moment, audioPath: string): string {
-		const created = ts.format("YYYY-MM-DDTHH:mm");
-		return [
-			"---",
-			"type: meeting",
-			`created: ${created}`,
-			`updated: ${created}`,
-			"tags: [meeting]",
-			"source: echo-meeting",
-			"---",
-			"",
-			`# Meeting — ${ts.format("YYYY-MM-DD HH:mm")}`,
-			"",
-			"## Recording",
-			`![[${audioPath}]]`,
-			"",
-			"## Transcript",
-			"_Pending._",
-			"",
-			"## Summary",
-			"_Pending._",
-			"",
-		].join("\n");
+	private captionsPath(note: TFile): string {
+		return note.path.replace(/\.md$/i, ".vtt");
+	}
+
+	private async saveCaptions(note: TFile, cues: Cue[]) {
+		const file = this.captionsPath(note);
+		await this.app.vault.adapter.write(file, vtt(cues));
+		await this.writeSection(note, "Transcript", noteCaptions(cues) + "\n\n[[" + file + "|WebVTT captions]]");
+	}
+
+	private async writeReport(note: TFile, report: string) {
+		await this.app.vault.process(note, content => {
+			const heading = /^## Summary\s*$/m.test(content) && !/^## Meeting report\s*$/m.test(content)
+				? "Summary" : "Meeting report";
+			const safe = report.replace(/^#{1,2}\s+/gm, "### ").replace(/!\[/g, "\\![")
+				.replace(/</g, "&lt;").replace(/>/g, "&gt;");
+			return this.replaceSection(content, heading, safe);
+		});
 	}
 
 	private async writeSection(note: TFile, heading: string, body: string) {
-		await this.app.vault.process(note, (data) => this.replaceSection(data, heading, body));
+		await this.app.vault.process(note, content => this.replaceSection(content, heading, body));
 	}
 
 	private replaceSection(content: string, heading: string, body: string): string {
-		const lines = content.split("\n");
-		const start = lines.findIndex((l) => l.trim() === `## ${heading}`);
-		if (start === -1) return `${content.trimEnd()}\n\n## ${heading}\n${body}\n`;
-		let end = lines.length;
-		for (let i = start + 1; i < lines.length; i++) {
-			if (/^#{1,2} /.test(lines[i])) {
-				end = i;
-				break;
-			}
-		}
-		return [...lines.slice(0, start + 1), body, "", ...lines.slice(end)]
-			.join("\n")
-			.replace(/\n{3,}/g, "\n\n");
+		const lines = content.split(/\r?\n/);
+		const start = lines.findIndex(line => line.trim() === "## " + heading);
+		if (start < 0) return content.trimEnd() + "\n\n## " + heading + "\n" + body + "\n";
+		const next = lines.findIndex((line, index) => index > start && /^#{1,2} /.test(line));
+		return [...lines.slice(0, start + 1), body, "", ...(next < 0 ? [] : lines.slice(next))].join("\n");
 	}
 
-	private sectionBody(content: string, heading: string): string {
-		const lines = content.split("\n");
-		const start = lines.findIndex((l) => l.trim() === `## ${heading}`);
-		if (start === -1) return "";
-		let end = lines.length;
-		for (let i = start + 1; i < lines.length; i++) {
-			if (/^#{1,2} /.test(lines[i])) {
-				end = i;
-				break;
-			}
-		}
-		return lines.slice(start + 1, end).join("\n").trim();
+	private async mediaFromNote(note: TFile): Promise<TFile> {
+		const match = (await this.app.vault.read(note)).match(MEDIA_EMBED);
+		if (!match) throw new Error("This note has no audio or video embed.");
+		const media = this.app.metadataCache.getFirstLinkpathDest(match[1], note.path)
+			?? this.app.vault.getAbstractFileByPath(normalizePath(match[1]));
+		if (!(media instanceof TFile)) throw new Error("Meeting file could not be found: " + match[1]);
+		return media;
 	}
 
-	private async audioFromNote(note: TFile): Promise<{ blob: Blob; name: string }> {
-		const data = await this.app.vault.read(note);
-		const m = data.match(AUDIO_EMBED_RE);
-		if (!m) throw new Error("no audio embed (![[...]]) found in note");
-		const file = this.app.vault.getAbstractFileByPath(normalizePath(m[1]));
-		if (!(file instanceof TFile)) throw new Error(`audio file not found: ${m[1]}`);
-		return { blob: new Blob([await this.app.vault.readBinary(file)]), name: file.name };
+	async playLastMeeting(note = this.lastNote) {
+		try {
+			if (!note) throw new Error("Open a meeting note first.");
+			const media = await this.mediaFromNote(note);
+			const path = this.captionsPath(note);
+			const adapter = this.app.vault.adapter;
+			const captions = await adapter.exists(path) ? await adapter.read(path) : "";
+			new MeetingPlayback(this.app, this.app.vault.getResourcePath(media), captions).open();
+		} catch (error) {
+			new Notice(this.msg(error));
+		}
 	}
 
 	/* -------------------------------------------------------------- */
@@ -1201,6 +1275,8 @@ export default class EchoMeetingPlugin extends Plugin {
 	}
 
 	private teardownRealtime() {
+		this.liveSpeech?.close();
+		this.liveSpeech = null;
 		this.stopAzure();
 		this.stopAzureSystem();
 		this.killEchoCapture();
@@ -1243,10 +1319,12 @@ export default class EchoMeetingPlugin extends Plugin {
 		const ctx = new AudioContext({ sampleRate: STREAM_SAMPLE_RATE });
 		this.mixCtx = ctx;
 		const gain = ctx.createGain();
+		gain.gain.value = .5;
 		ctx.createMediaStreamSource(this.micStream).connect(gain);
 		ctx.createMediaStreamSource(this.sysStream).connect(gain);
 		const dest = ctx.createMediaStreamDestination();
 		gain.connect(dest);
+		await ctx.resume();
 		return dest.stream;
 	}
 
@@ -1262,7 +1340,6 @@ export default class EchoMeetingPlugin extends Plugin {
 			this.mixCtx = null;
 		}
 		this.recorder = null;
-		this.chunks = [];
 	}
 
 	private delay(ms: number): Promise<void> {
@@ -1273,10 +1350,6 @@ export default class EchoMeetingPlugin extends Plugin {
 		const adapter = this.app.vault.adapter;
 		const base = adapter instanceof FileSystemAdapter ? adapter.getBasePath() : "";
 		return `${base}/${this.manifest.dir ?? ".obsidian/plugins/echo-meeting"}`;
-	}
-
-	private basename(p: string): string {
-		return p.split("/").pop() ?? p;
 	}
 
 	private msg(err: unknown): string {
@@ -1310,14 +1383,9 @@ export default class EchoMeetingPlugin extends Plugin {
 		await this.app.vault.createFolder(path).catch(() => undefined);
 	}
 
-	private async openNote(file: TFile) {
-		await this.app.workspace.getLeaf(false).openFile(file);
-	}
-
 	private startTimer() {
 		this.stopTimer();
 		this.timerId = window.setInterval(() => this.renderStatus(), 1000);
-		this.registerInterval(this.timerId);
 	}
 
 	private stopTimer() {
@@ -1327,8 +1395,8 @@ export default class EchoMeetingPlugin extends Plugin {
 		}
 	}
 
-	private renderStatus() {
-		this.updateView();
+	private renderStatus(force = false) {
+		this.updateView(force);
 		if (!this.statusEl) return;
 		if (!this.isRecording) {
 			this.statusEl.setText("");
@@ -1350,7 +1418,12 @@ export default class EchoMeetingPlugin extends Plugin {
 	}
 
 	async loadSettings() {
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+		const saved = await this.loadData() as Partial<EchoSettings> | null;
+		this.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
+		if ((await this.readEnv()).OPENAI_API_KEY) {
+			if (!saved?.sttProvider) this.settings.sttProvider = "openai";
+			if (!saved?.streamModel) this.settings.streamModel = "openai";
+		}
 	}
 
 	async saveSettings() {
@@ -1398,11 +1471,11 @@ class EchoSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("Mode")
-			.setDesc("Batch = transcribe whole file on stop (large-v3, private). Realtime = live WS transcript (turbo) + re-transcribe on stop.")
+			.setDesc("Live displays bilingual captions while recording. Record only processes audio when you stop.")
 			.addDropdown((d) =>
 				d
-					.addOption("batch", "Batch (whole file on stop)")
-					.addOption("realtime", "Realtime (live WS stream)")
+					.addOption("batch", "Record only")
+					.addOption("realtime", "Live bilingual captions")
 					.setValue(s.mode)
 					.onChange(async (v) => {
 						s.mode = v as Mode;
@@ -1470,20 +1543,43 @@ class EchoSettingTab extends PluginSettingTab {
 			.setDesc("OpenAI (cloud, key from env.sh) or your local server (free/private). Realtime WS always uses the local stream endpoint.")
 			.addDropdown((d) =>
 				d
-					.addOption("openai", "OpenAI (cloud)")
-					.addOption("local", "Local server (stt.jjluo.com)")
+					.addOption("device", "On-device Whisper")
+					.addOption("openai", "OpenAI file transcription")
+					.addOption("local", "Compatible transcription server")
 					.setValue(s.sttProvider)
 					.onChange(async (v) => {
-						s.sttProvider = v as "openai" | "local";
+						s.sttProvider = v as EchoSettings["sttProvider"];
 						await this.plugin.saveSettings();
 					}),
 			);
-		this.text("OpenAI model", "provider=OpenAI. Key read from env.sh, never stored here.", "whisper-1", () => s.openaiModel, (v) => (s.openaiModel = v || "whisper-1"));
-		this.text("env.sh path", "Exports OPENAI_API_KEY. Blank = <vault>/env.sh.", "<vault>/env.sh", () => s.envPath, (v) => (s.envPath = v));
-		this.text("Batch endpoint", "provider=Local. OpenAI-compatible /v1/audio/transcriptions (large-v3).", "https://stt.jjluo.com/v1/audio/transcriptions", () => s.sttUrl, (v) => (s.sttUrl = v));
-		this.text("Batch model", "Model name sent to the batch endpoint.", "whisper-1", () => s.sttModel, (v) => (s.sttModel = v || "whisper-1"));
-		this.text("Realtime endpoint", "WebSocket streaming URL (sends {text,is_final}).", "wss://stt.jjluo.com/v1/audio/stream", () => s.sttStreamUrl, (v) => (s.sttStreamUrl = v));
-		this.text("Realtime model", "Sent as first WS message: azure | whisper-large-v3-turbo | sensevoice.", "whisper-large-v3-turbo", () => s.streamModel, (v) => (s.streamModel = v || "whisper-large-v3-turbo"));
+		this.text("On-device file model", "Whisper model for recordings and video playback. Use large-v3 for a slower full-size model.", "large-v3-turbo", () => s.whisperFileModel, v => { s.whisperFileModel = v || "large-v3-turbo"; });
+		this.text("OpenAI file model", "Uses OPENAI_API_KEY.", "gpt-transcribe", () => s.openaiModel, v => { s.openaiModel = v || "gpt-transcribe"; });
+		this.text("Credentials file", "Optional KEY=value file override. On Windows, Echo also reads the user profile credentials file.", "<vault>/env.sh", () => s.envPath, v => { s.envPath = v; });
+		this.text("Compatible HTTP endpoint", "OpenAI-compatible transcription endpoint.", "http://127.0.0.1:8000/v1/audio/transcriptions", () => s.sttUrl, v => { s.sttUrl = v; });
+		this.text("Compatible file model", "Model name sent to the configured server.", "whisper-1", () => s.sttModel, v => { s.sttModel = v || "whisper-1"; });
+
+		new Setting(containerEl).setName("Live speech provider")
+			.setDesc("OpenAI Realtime requires OPENAI_API_KEY. On-device Whisper uses a downloaded model.")
+			.addDropdown(dropdown => {
+				dropdown.addOption("on-device", "On-device Whisper")
+					.addOption("openai", "OpenAI Realtime")
+					.addOption("azure-direct", "Azure Speech")
+					.addOption("compatible", "Compatible WebSocket")
+					.setValue(["on-device", "openai", "azure-direct"].includes(s.streamModel) ? s.streamModel : "compatible")
+					.onChange(async value => {
+						s.streamModel = value === "compatible" ? "whisper-large-v3-turbo" : value;
+						await this.plugin.saveSettings();
+						this.display();
+					});
+			});
+		if (s.streamModel === "on-device") {
+			this.text("On-device live model", "Small is tuned for CPU latency. Use a larger model if your device can keep up.", "small", () => s.whisperLiveModel, v => { s.whisperLiveModel = v || "small"; });
+		} else if (s.streamModel === "openai") {
+			this.text("OpenAI live model", "Transcription-only Realtime model.", "gpt-live-transcribe", () => s.openaiLiveModel, v => { s.openaiLiveModel = v || "gpt-live-transcribe"; });
+		} else if (s.streamModel !== "azure-direct") {
+			this.text("Compatible WebSocket endpoint", "The server returns text and is_final.", "ws://127.0.0.1:8000/v1/audio/stream", () => s.sttStreamUrl, v => { s.sttStreamUrl = v; });
+			this.text("Compatible live model", "Model sent to the configured WebSocket server.", "whisper-large-v3-turbo", () => s.streamModel, v => { s.streamModel = v || "whisper-large-v3-turbo"; });
+		}
 
 		new Setting(containerEl)
 			.setName("System audio via EchoCapture (real-time, no BlackHole)")
@@ -1529,7 +1625,7 @@ class EchoSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("Re-transcribe after realtime")
-			.setDesc("On stop, re-run the full recording through the batch (large-v3) endpoint for a high-quality final transcript.")
+			.setDesc("Use the selected file model to refine captions from saved audio when you stop.")
 			.addToggle((t) =>
 				t.setValue(s.reTranscribe).onChange(async (v) => {
 					s.reTranscribe = v;
@@ -1539,7 +1635,7 @@ class EchoSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("Auto-process after batch recording")
-			.setDesc("Batch mode: transcribe + summarize automatically when a recording stops.")
+			.setDesc("Record-only mode automatically processes the saved file when you stop.")
 			.addToggle((t) =>
 				t.setValue(s.autoProcess).onChange(async (v) => {
 					s.autoProcess = v;
@@ -1547,8 +1643,12 @@ class EchoSettingTab extends PluginSettingTab {
 				}),
 			);
 
-		containerEl.createEl("h3", { text: "Summary (Claude OAuth)" });
-		this.text("Summary model", "Claude via OAuth: opus | sonnet | haiku.", "opus", () => s.summaryModel, (v) => (s.summaryModel = v || "opus"));
+		containerEl.createEl("h3", { text: "Translation and reports" });
+		this.text("Caption language A", "Speech in language B and other languages is translated into this language.", "Simplified Chinese", () => s.languageA, v => { s.languageA = v || "Simplified Chinese"; });
+		this.text("Caption language B", "Speech in language A is translated into this language.", "English", () => s.languageB, v => { s.languageB = v || "English"; });
+		this.text("Translation model", "A low-latency text model. The codex/ prefix uses your local Codex sign-in.", "codex/gpt-6-luna", () => s.translationModel, v => { s.translationModel = v || "codex/gpt-6-luna"; });
+		this.text("Report model", "The codex/ prefix uses your local Codex sign-in. Existing Claude model names also work.", "codex/gpt-6.2-sol", () => s.summaryModel, v => { s.summaryModel = v || "codex/gpt-6.2-sol"; });
+		this.text("Report language", "Language used in the meeting report.", "Simplified Chinese", () => s.reportLanguage, v => { s.reportLanguage = v || "Simplified Chinese"; });
 
 		containerEl.createEl("h3", { text: "Advanced (optional overrides)" });
 		this.text("Python path", "Blank = bundled venv.", "<plugin>/py/.venv/bin/python", () => s.pythonPath, (v) => (s.pythonPath = v));
@@ -1561,97 +1661,122 @@ class EchoSettingTab extends PluginSettingTab {
 /* ------------------------------------------------------------------ */
 
 const PHASE_LABEL: Record<Phase, string> = {
-	idle: "⚪ Idle — ready",
-	recording: "🔴 Recording",
-	transcribing: "⏳ Transcribing…",
-	summarizing: "⏳ Summarizing…",
-	done: "✅ Done",
+	idle: "Ready",
+	starting: "Opening audio input",
+	recording: "Recording",
+	importing: "Importing media",
+	transcribing: "Transcribing",
+	translating: "Translating",
+	summarizing: "Writing meeting report",
+	done: "Complete",
+	error: "Processing stopped",
 };
 
 function fmtSec(total: number): string {
-	const m = Math.floor(total / 60);
-	const s = total % 60;
-	return `${m}:${s.toString().padStart(2, "0")}`;
+	const h = Math.floor(total / 3600).toString();
+	const m = (Math.floor(total / 60) % 60).toString().padStart(2, "0");
+	const s = (total % 60).toString().padStart(2, "0");
+	return (total >= 3600 ? h + ":" : "") + m + ":" + s;
 }
 
 class EchoMeetingView extends ItemView {
-	plugin: EchoMeetingPlugin;
-
-	constructor(leaf: WorkspaceLeaf, plugin: EchoMeetingPlugin) {
-		super(leaf);
-		this.plugin = plugin;
-	}
-
-	getViewType(): string {
-		return VIEW_TYPE_ECHO;
-	}
-	getDisplayText(): string {
-		return "Echo Meeting";
-	}
-	getIcon(): string {
-		return ECHO_ICON;
-	}
-
-	async onOpen() {
-		this.render();
-	}
-	async onClose() {
-		/* nothing to clean up */
-	}
+	constructor(leaf: WorkspaceLeaf, private plugin: EchoMeetingPlugin) { super(leaf); }
+	getViewType() { return VIEW_TYPE_ECHO; }
+	getDisplayText() { return "Echo Meeting"; }
+	getIcon() { return ECHO_ICON; }
+	async onOpen() { this.render(); }
 
 	render() {
-		const s = this.plugin.panelSnapshot();
-		const c = this.containerEl.children[1] as HTMLElement;
-		c.empty();
-		c.addClass("echo-panel");
+		const state = this.plugin.panelSnapshot();
+		const panel = this.contentEl;
+		const previous = panel.querySelector(".echo-transcript");
+		const follow = !previous || previous.scrollHeight - previous.scrollTop - previous.clientHeight < 32;
+		const scroll = previous?.scrollTop ?? 0;
+		panel.empty();
+		panel.addClass("echo-panel");
 
-		c.createEl("h3", { text: "🎙️ Echo Meeting" });
+		panel.createEl("h3", { text: "Echo Meeting" });
+		const status = PHASE_LABEL[state.phase] + (state.recording ? " · " + fmtSec(state.seconds) : "");
+		panel.createDiv({ text: status, cls: "echo-status" });
+		if (state.progress) panel.createDiv({ text: state.progress, cls: "echo-progress" });
+		if (state.warning) panel.createDiv({ text: state.warning, cls: "echo-warning" });
 
-		// Status (big)
-		const label =
-			s.phase === "recording"
-				? `${PHASE_LABEL.recording}  ${fmtSec(s.seconds)}`
-				: PHASE_LABEL[s.phase];
-		c.createEl("div", { text: label, cls: "echo-status" });
+		const actions = panel.createDiv({ cls: "echo-actions" });
+		const record = actions.createEl("button", { text: state.recording ? "Stop recording" : "Start recording", cls: "mod-cta" });
+		record.disabled = state.busy;
+		record.onclick = () => void this.plugin.toggleRecording();
+		const importFile = actions.createEl("button", { text: "Import recording" });
+		importFile.disabled = state.busy || state.recording;
+		importFile.onclick = () => this.plugin.chooseMedia();
 
-		// Start / Stop
-		const btn = c.createEl("button", {
-			text: s.recording ? "⏹ Stop" : "▶ Start recording",
-			cls: "mod-cta echo-btn",
-		});
-		btn.addEventListener("click", () => void this.plugin.toggleRecording());
-
-		// Plan: what will be created + which models
-		c.createEl("div", { text: s.recording ? "This session" : "What will be created", cls: "echo-label" });
-		const cfg = c.createEl("div", { cls: "echo-cfg" });
-		const row = (k: string, v: string) => {
-			const r = cfg.createEl("div", { cls: "echo-row" });
-			r.createEl("span", { text: k, cls: "echo-k" });
-			r.createEl("span", { text: v, cls: "echo-v" });
-		};
-		row("Mode", s.mode === "realtime" ? "realtime (live)" : "batch (on stop)");
-		row("Transcribe", `${s.stt}  ·  ${s.provider}`);
-		row("Summary", `${s.summaryModel}  ·  OAuth Claude`);
-		row("Note →", `${s.noteFolder}/`);
-		row("Audio →", `${s.audioFolder}/`);
-
-		// Live transcript
-		c.createEl("div", { text: "Live transcript", cls: "echo-label" });
-		const box = c.createEl("div", { cls: "echo-transcript" });
-		box.setText(s.transcript || (s.recording ? "listening…" : "—"));
-		// Auto-scroll to the latest line as the transcript grows.
-		requestAnimationFrame(() => {
-			box.scrollTop = box.scrollHeight;
-		});
-
-		// Open note
-		if (s.notePath) {
-			const open = c.createEl("a", { text: "▶ open meeting note", cls: "echo-open" });
-			open.addEventListener("click", (e) => {
-				e.preventDefault();
-				const f = this.app.vault.getAbstractFileByPath(s.notePath);
-				if (f instanceof TFile) void this.app.workspace.getLeaf(false).openFile(f);
-			});
+		panel.createEl("h4", { text: "Captions", cls: "echo-label" });
+		panel.createDiv({ text: state.languages.join(" / ") + " · " + state.model, cls: "echo-progress" });
+		const captions = panel.createDiv({ cls: "echo-transcript" });
+		if (!state.captions.length && !state.partial) {
+			captions.createDiv({ text: state.recording ? "Listening…" : "Captions will appear here.", cls: "echo-muted" });
 		}
+		for (const cue of state.captions) {
+			const row = captions.createDiv({ cls: "echo-cue" });
+			row.createDiv({ text: fmtSec(Math.floor(cue.start)) + (cue.speaker ? " · " + cue.speaker : ""), cls: "echo-time" });
+			row.createDiv({ text: cue.text, cls: "echo-original" });
+			row.createDiv({ text: cue.translation ?? (state.recording ? "Translating…" : "Translation pending"), cls: "echo-translation" });
+		}
+		if (state.partial) captions.createDiv({ text: state.partial, cls: "echo-muted" });
+		captions.scrollTop = follow ? captions.scrollHeight : scroll;
+
+		const notePath = state.notePath;
+		if (notePath) {
+			const links = panel.createDiv({ cls: "echo-actions echo-links" });
+			links.createEl("button", { text: "Open meeting note" }).onclick = () => {
+				const file = this.app.vault.getAbstractFileByPath(notePath);
+				if (file instanceof TFile) void this.app.workspace.getLeaf(false).openFile(file);
+			};
+			const play = links.createEl("button", { text: "Play with captions" });
+			play.disabled = state.recording;
+			play.onclick = () => void this.plugin.playLastMeeting();
+		}
+	}
+}
+
+class MeetingPlayback extends Modal {
+	private sourceUrl = "";
+	private element: HTMLVideoElement | null = null;
+
+	constructor(app: App, private mediaUrl: string, private captions: string) { super(app); }
+
+	onOpen() {
+		this.setTitle("Meeting playback");
+		this.modalEl.addClass("echo-player");
+		const video = this.contentEl.createEl("video", { cls: "echo-video" });
+		this.element = video;
+		video.controls = true;
+		video.preload = "metadata";
+		video.src = this.mediaUrl;
+		const subtitle = this.contentEl.createDiv({ cls: "echo-player-caption", attr: { "aria-live": "polite" } });
+		video.onerror = () => subtitle.setText("This media codec could not be played by Obsidian. The transcript and WebVTT are in the meeting note.");
+		if (this.captions) {
+			this.sourceUrl = URL.createObjectURL(new Blob([this.captions], { type: "text/vtt" }));
+			const track = video.createEl("track");
+			track.kind = "subtitles";
+			track.src = this.sourceUrl;
+			track.track.mode = "hidden";
+			track.track.oncuechange = () => {
+				const active = Array.from(track.track.activeCues ?? []) as VTTCue[];
+				subtitle.empty();
+				for (const cue of active) {
+					for (const line of cue.text.split("\n")) {
+						const value = line.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+						subtitle.createDiv({ text: value });
+					}
+				}
+			};
+		}
+	}
+
+	onClose() {
+		this.element?.pause();
+		this.contentEl.empty();
+		this.element = null;
+		if (this.sourceUrl) URL.revokeObjectURL(this.sourceUrl);
 	}
 }

@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+	<meta charset="utf-8">
+	<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'">
+	<title>Echo 悬浮字幕</title>
+	<link rel="stylesheet" href="floating.css">
+</head>
+<body>
+	<section class="caption" aria-label="悬浮双语字幕">
+		<button id="hide" type="button" title="隐藏浮窗" aria-label="隐藏浮窗">×</button>
+		<div id="source">正在聆听…</div>
+		<div id="translation" hidden></div>
+	</section>
+	<script src="floating-renderer.js"></script>
+</body>
+</html>

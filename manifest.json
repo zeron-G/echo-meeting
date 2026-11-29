@@ -1,9 +1,9 @@
 {
 	"id": "echo-meeting",
 	"name": "Echo Meeting",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"minAppVersion": "1.5.0",
-	"description": "Record meetings into your vault — manual now, voice-activity (VAD) auto-detection next. Saves audio + a markdown note into your meeting space.",
+	"description": "Record meetings with live bilingual captions, and turn audio or video into a timestamped transcript and meeting report.",
 	"author": "Junjie Luo",
 	"isDesktopOnly": true
 }

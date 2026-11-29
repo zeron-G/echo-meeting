@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1" />
+	<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' blob:; style-src 'self'; media-src 'self' echo-media: blob:; worker-src 'self' blob:; connect-src 'self' echo-media: blob:; img-src 'self' data:" />
+	<title>Echo Meeting</title>
+	<link rel="stylesheet" href="desktop.css" />
+</head>
+<body>
+	<div class="layout">
+		<aside class="sidebar">
+			<div class="brand">
+				<div class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+				<span>Echo Meeting</span>
+			</div>
+			<div class="sidebar-actions">
+				<label class="capture-source" for="capture-source">录音来源
+					<select id="capture-source">
+						<option value="mixed">电脑声音 + 麦克风</option>
+						<option value="system">仅电脑声音</option>
+						<option value="mic">仅麦克风</option>
+					</select>
+				</label>
+				<button id="record" class="primary"><span class="record-dot"></span><span id="record-label">开始会议</span></button>
+				<button id="import" class="secondary">导入视频或录音</button>
+			</div>
+			<div class="input-levels" id="input-levels" hidden>
+				<label id="system-level-label">电脑声音<meter id="system-level" min="0" max="1" value="0"></meter></label>
+				<label id="mic-level-label">麦克风<meter id="mic-level" min="0" max="1" value="0"></meter></label>
+			</div>
+			<div class="history-head">最近会议</div>
+			<div id="history" class="history"></div>
+			<details class="settings">
+				<summary>采集和语言设置</summary>
+				<div class="settings-fields">
+					<label>麦克风<select id="mic"><option value="">系统默认</option></select></label>
+					<label id="output-label">电脑播放设备<select id="output"><option value="">Windows 默认播放设备</option></select></label>
+					<label>语音识别<select id="provider"><option value="auto">自动</option><option value="openai">OpenAI</option><option value="device">本机 Whisper</option></select></label>
+					<div class="languages">
+						<label>字幕语言 A<select id="lang-a"></select></label>
+						<label>字幕语言 B<select id="lang-b"></select></label>
+					</div>
+					<label>报告语言<select id="report-lang"></select></label>
+				</div>
+			</details>
+		</aside>
+		<main class="workspace">
+			<header class="workspace-head">
+				<div class="heading">
+					<div id="status" class="status"><i></i><span id="status-label">就绪</span></div>
+					<h1 id="meeting-title">会议工作台</h1>
+					<p id="meta">开始会议或导入一段录音。</p>
+				</div>
+				<div class="head-actions">
+					<button type="button" id="floating" aria-pressed="false" hidden>悬浮字幕</button>
+					<button type="button" id="files" hidden>成果文件</button>
+					<button type="button" id="retry" hidden>重新处理</button>
+				</div>
+			</header>
+			<div id="warning" class="warning" role="status" hidden></div>
+			<section class="content">
+				<nav class="tabs" aria-label="会议内容">
+					<button id="tab-subtitles" class="active" aria-pressed="true">双语字幕</button>
+					<button id="tab-report" aria-pressed="false">会议报告</button>
+					<span id="cue-count"></span>
+				</nav>
+				<div id="subtitles" class="subtitles">
+					<div id="playback" class="playback" hidden><video id="player" controls preload="metadata"></video><div id="overlay"></div></div>
+					<div id="captions" class="captions" role="log" aria-live="off">
+						<div class="empty"><div class="waves" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div><strong>等候语音输入</strong><p>会议字幕会按时间在这里显示。</p></div>
+					</div>
+				</div>
+				<article id="report" class="report" hidden></article>
+			</section>
+		</main>
+	</div>
+	<script src="renderer.js"></script>
+</body>
+</html>

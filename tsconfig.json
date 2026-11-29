@@ -20,7 +20,6 @@
 			"ES2018"
 		]
 	},
-	"include": [
-		"**/*.ts"
-	]
+	"include": ["**/*.ts"],
+	"exclude": ["node_modules", ".build", "py/.venv"]
 }

@@ -1,12 +1,17 @@
 {
 	"name": "echo-meeting",
-	"version": "0.1.0",
-	"description": "Echo Meeting — record meetings into your Obsidian vault.",
+	"version": "0.2.0",
+	"description": "Live bilingual meeting captions and reports",
 	"main": "main.js",
 	"scripts": {
 		"dev": "node esbuild.config.mjs",
 		"build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
-		"version": "node version-bump.mjs && git add manifest.json versions.json"
+		"version": "node version-bump.mjs && git add manifest.json versions.json",
+		"install-plugin": "npm run build && node scripts/install-plugin.mjs",
+		"desktop:build": "tsc -noEmit -skipLibCheck && node desktop/build.mjs",
+		"desktop": "npm run desktop:build && electron .build/desktop",
+		"desktop:package": "npm run desktop:build && node desktop/package.mjs",
+		"desktop:test": "esbuild tests/live-captions.test.ts --bundle --platform=node --outfile=.build/tests/live-captions.test.cjs && node --test .build/tests/live-captions.test.cjs"
 	},
 	"keywords": [
 		"obsidian",
@@ -18,7 +23,9 @@
 	"license": "MIT",
 	"devDependencies": {
 		"@types/node": "^22.0.0",
+		"@types/ws": "^8.18.2",
 		"builtin-modules": "^4.0.0",
+		"electron": "^45.4.1",
 		"esbuild": "^0.25.0",
 		"obsidian": "latest",
 		"tslib": "^2.8.0",
@@ -28,6 +35,7 @@
 		"esbuild@0.25.12": true
 	},
 	"dependencies": {
-		"microsoft-cognitiveservices-speech-sdk": "^1.50.0"
+		"microsoft-cognitiveservices-speech-sdk": "^1.50.0",
+		"ws": "^8.23.0"
 	}
 }

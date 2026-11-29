@@ -1,52 +1,76 @@
 .echo-panel {
-	padding: 0 12px;
+	padding: 4px 12px;
 }
 .echo-status {
 	font-size: 1.1em;
 	font-weight: 600;
-	margin: 8px 0 12px;
+	margin: 8px 0 4px;
 }
-.echo-btn {
-	width: 100%;
-	margin-bottom: 14px;
+.echo-progress, .echo-muted {
+	color: var(--text-muted);
+	font-size: 0.88em;
+	overflow-wrap: anywhere;
+}
+.echo-warning {
+	border-left: 2px solid var(--text-warning);
+	padding: 4px 8px;
+	margin: 8px 0;
+	font-size: 0.88em;
+	overflow-wrap: anywhere;
+	white-space: pre-line;
+}
+.echo-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin: 12px 0;
+}
+.echo-actions button {
+	flex: 1 1 130px;
 }
 .echo-label {
-	font-size: 0.8em;
-	text-transform: uppercase;
-	letter-spacing: 0.05em;
-	color: var(--text-muted);
-	margin: 10px 0 4px;
-}
-.echo-cfg {
-	font-size: 0.85em;
-}
-.echo-row {
-	display: flex;
-	justify-content: space-between;
-	gap: 8px;
-	padding: 2px 0;
-	border-bottom: 1px solid var(--background-modifier-border);
-}
-.echo-k {
-	color: var(--text-muted);
-}
-.echo-v {
-	text-align: right;
-	font-family: var(--font-monospace);
-	font-size: 0.92em;
+	margin: 18px 0 3px;
 }
 .echo-transcript {
-	max-height: 320px;
+	max-height: 52vh;
 	overflow-y: auto;
-	white-space: pre-wrap;
-	font-size: 0.9em;
-	line-height: 1.5;
-	padding: 8px;
-	border-radius: 6px;
+	overflow-wrap: anywhere;
+	line-height: 1.55;
+	padding: 8px 10px;
+	margin-top: 7px;
+	border-radius: 8px;
 	background: var(--background-secondary);
 }
-.echo-open {
-	display: inline-block;
-	margin-top: 12px;
-	cursor: pointer;
+.echo-cue + .echo-cue {
+	margin-top: 8px;
+	padding-top: 8px;
+	border-top: 1px solid var(--background-modifier-border);
+}
+.echo-time {
+	color: var(--text-muted);
+	font-size: 0.75em;
+	font-variant-numeric: tabular-nums;
+}
+.echo-translation {
+	color: var(--text-muted);
+}
+.echo-player {
+	width: min(920px, 91vw);
+}
+.echo-video {
+	display: block;
+	width: 100%;
+	max-height: 62vh;
+	background: #111;
+}
+.echo-player-caption {
+	min-height: 4em;
+	margin-top: 8px;
+	padding: 8px;
+	color: var(--text-normal);
+	text-align: center;
+	overflow-wrap: anywhere;
+}
+.echo-player-caption div + div {
+	color: var(--text-muted);
 }

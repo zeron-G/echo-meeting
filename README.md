@@ -1,218 +1,78 @@
 # Echo Meeting
 
-An Obsidian plugin that records meetings straight into your vault, **transcribes** them, and files a clean markdown note (audio + transcript + AI summary) into your meeting space. Local-first, macOS.
+Echo Meeting provides live bilingual captions and reports from audio or video. It runs as a standalone desktop app and also includes an Obsidian plugin.
 
-> Manual/automatic capture, batch + live transcription, and AI summaries work today (`v0.1.0`). A live "copilot" that organizes notes *during* the meeting is planned.
+## Standalone desktop app
 
----
+On Windows, open `.build/Echo Meeting 0.4.0/Echo Meeting.exe` after packaging. Keep the application folder together. The package includes the Python runtime and providers. From a source checkout, run `npm run desktop` after installing the development dependencies.
 
-## How it works
-
-Echo Meeting is one part of a small **3-component system**:
-
-```
-🎤 mic ───────────┐
-                   ├──▶  Echo Meeting plugin  ──▶  STT backend  ──▶  🤖 LLM summary  ──▶  📝 vault note
-🔊 far-end audio ──┘        (this repo)          (transcribe)         (llm_engine)
-   via EchoCapture  OR  BlackHole
+```powershell
+npm ci
+uv venv --python 3.12 py/.venv
+uv pip install --python py/.venv/Scripts/python.exe -r py/requirements-desktop.txt
+npm run desktop
 ```
 
-1. **Echo Meeting** (this repo) — the Obsidian plugin: records, orchestrates, writes the note.
-2. **Far-end audio capture** — a meeting's *other participants* come out of your speakers, not your mic. You need one of:
-   - **[EchoCapture](https://github.com/jluo41/echo-capture)** — a tiny native macOS helper (CoreAudio process tap). No routing tricks. **Recommended.**
-   - **BlackHole** — a free virtual audio device (manual routing). See [Option B](#option-b--blackhole-manual-routing).
-3. **STT backend** — transcribes audio. Either **OpenAI** (cloud, easiest) or a **self-hosted Whisper server** (private, supports live streaming).
+Use **开始会议** to start a recording with bilingual captions. **结束并生成报告** saves the audio and automatically produces the report. **导入视频或录音** starts processing a file. The standalone app keeps results in `%USERPROFILE%\Echo Meetings` on Windows. **成果文件** opens the selected meeting's folder containing the original media, `transcript.md`, `captions.vtt`, and `report.md`. The app lists recent sessions and supports seeking into playable media from caption timestamps.
 
-The summary step uses the vendored `py/llm_engine`, which by default calls **OAuth Claude** (via `~/.claude`, $0 under a subscription) — or the Anthropic API with a key.
+The app defaults to OpenAI speech if the configured API key exists. **采集和语言设置** changes the provider, microphone, playback device, caption languages, and report language. On Windows, **录音来源** defaults to computer audio plus microphone. Choose computer audio only for a video or any meeting where your microphone is unnecessary. The audio meters show both inputs independently. The WASAPI capture follows the Windows default playback endpoint unless you select a specific device. If the meeting app routes to another headset or speaker, select that same endpoint.
 
----
+A transparent, always-on-top bilingual caption window opens when recording starts. Drag it to reposition it, or use **悬浮字幕** to hide or restore it. The same control makes captions float while playing an imported video. The translation and report models reuse the local Codex OAuth sign-in.
 
-## Requirements
+In the desktop app, OpenAI source-text deltas start a provisional translation while the speaker is still talking. Codex OAuth streams the translation in the same caption row and can revise the wording as more source text arrives. Local Whisper starts translating as soon as it returns a recognized segment. The saved transcript and report use the post-meeting pass.
 
-- **Obsidian** `1.5.0+` — **desktop only** (macOS).
-- **Node.js** 18+ (to build the plugin).
-- **Python** 3.10+ (for the transcribe/summarize helpers).
-- An **STT backend** (OpenAI key *or* a self-hosted Whisper server).
-- An **LLM** for summaries (OAuth Claude via Claude Code, or an Anthropic API key).
-- For live mode: an **Azure Speech** key (or your own streaming server).
+Run `npm run desktop:package` to build the Windows application folder. The packaging step uses `uv` and a Python 3.12 interpreter from the source environment.
 
----
+## Obsidian workflows
 
-## Install
+- **Live meeting** — Open the Echo Meeting side panel and select **Start recording**. The panel shows each original utterance with its translation underneath. Stop to save the recording, finalize the captions, and write the report.
+- **Recorded meeting** — Select **Import recording** to copy an audio or video file into the vault and process it. For media already in the vault, right-click it and select **Create Echo Meeting report**. Echo uses the first audio track.
+- **Review** — Select **Play with captions** in the panel or run the corresponding command with the meeting note open. The player follows the timestamped captions. The note also links the WebVTT file for other players. Playback uses Obsidian's media codecs. The transcription backend can decode additional formats, such as MKV, even when the player cannot display the original.
+- **Retry** — Run **Reprocess the active meeting note or media file**. This also works with recording embeds from the original version. The original media stays in place when a model request fails.
 
-Clone (or copy) into your vault's plugins folder and build:
+The report covers the overview, discussion, decisions, action items, and open questions. It cites transcript timestamps and includes owners and deadlines where the meeting states them. The subtitle pair defaults to Simplified Chinese and English. The panel keeps the original utterance visible while the translation is in flight.
 
-```bash
-cd /path/to/YourVault/.obsidian/plugins
-git clone https://github.com/jluo41/echo-meeting.git
-cd echo-meeting
-npm install
-npm run build        # produces main.js
+## Model settings
+
+| Task | Default | Alternatives |
+| --- | --- | --- |
+| Live speech recognition | On-device multilingual Whisper `small` | OpenAI `gpt-live-transcribe`, a larger on-device model, Azure Speech, or a compatible WebSocket server |
+| Audio and video transcription | On-device Whisper `large-v3-turbo` | Higher-compute Whisper `large-v3`, OpenAI `gpt-transcribe`, or an OpenAI-compatible endpoint |
+| Subtitle translation | Codex OAuth `gpt-6-luna` | Configure another model available to your sign-in |
+| Meeting report | Codex OAuth `gpt-6.2-sol` | Configure a compatible text model and report language |
+
+On-device speech recognition runs on the machine and supports CPU inference. The local live path emits captions in short speech segments, with pauses triggering earlier submission. By default, Echo runs the selected file model after a live session to refine the transcript. On OpenAI Realtime, voiced PCM frames are streamed and original-text deltas are shown before the final segment. Translation starts when a segment finalizes. CPU speed, network latency, and speech length affect when the bilingual row completes.
+
+OpenAI speech recognition uses the official API and needs `OPENAI_API_KEY`. [Live transcription](https://developers.openai.com/api/docs/guides/realtime-transcription) · [File transcription](https://developers.openai.com/api/docs/guides/speech-to-text)
+
+With a configured key, a fresh install selects OpenAI for both live and file transcription. Existing provider selections are preserved. On Windows, Echo reads `%LOCALAPPDATA%\EchoMeeting\credentials.env` for per-user credentials outside the vault. The vault credentials file can override these values.
+
+The default text providers use the file-backed Codex sign-in on the same machine through [codex_oauth](https://github.com/zeron-G/codex_oauth). The transport sends transcript text to the Codex backend. Model availability depends on the signed-in account. No speech audio is sent by the OAuth text transport.
+
+## Install on desktop
+
+Requires Node.js, Python 3.12, and an Obsidian desktop vault. PyAV includes the required FFmpeg libraries.
+
+```powershell
+npm ci
+npm run install-plugin -- "D:\path\to\your-vault"
+
+uv venv --python 3.12 py/.venv
+uv pip install --python py/.venv/Scripts/python.exe -r py/requirements.txt
 ```
 
-Then in Obsidian: **Settings → Community plugins → enable "Echo Meeting"**. (You may need to toggle *Restricted mode* off and reload.)
+On macOS or Linux, use `py/.venv/bin/python` in the install command. In Obsidian, enable **Echo Meeting** under **Community plugins**. Set **Python path** to the absolute path of this checkout's virtual environment interpreter. You can also create the environment in the installed plugin's `py/.venv` and leave **Python path** blank.
 
-## Set up secrets (`env.sh`)
+Run `codex login` on the same machine if you need to create a Codex sign-in. The SDK reads `~/.codex/auth.json`, or the path given by `CODEX_OAUTH_AUTH_JSON`. If your Codex installation uses an OS keychain, configure file-backed login for this SDK. Credential settings are read from environment variables and, optionally, assignment lines in the configured credentials file. See `env.sh.example`.
 
-The plugin sources a shell file for API keys — they are **never** stored in `data.json`.
+The first on-device run downloads a Whisper model. To warm the cache before starting a meeting, run this with the configured Python interpreter:
 
-```bash
-cp env.sh.example /path/to/YourVault/env.sh   # default location
-chmod 600 /path/to/YourVault/env.sh
+```powershell
+py/.venv/Scripts/python.exe -c 'from faster_whisper.utils import download_model; download_model("small"); download_model("large-v3-turbo")'
 ```
 
-Edit it and fill in what you use:
+## Audio sources
 
-```bash
-export OPENAI_API_KEY="sk-..."      # for OpenAI STT (batch)
-export AZURE_SPEECH_KEY="..."       # for live/realtime mode
-# export ANTHROPIC_API_KEY="..."    # only if not using OAuth Claude
-```
+The default input is your microphone. For an online meeting using headphones, configure **System audio (2nd source)** with a loopback or virtual input to capture the remote participants as well. On macOS, the existing Azure Speech mode also supports a separately installed EchoCapture helper. With that helper, the live transcript can contain remote audio that is absent from the saved microphone file. Echo retains the live transcript for the report in that mode.
 
-Blank `env.sh path` in Settings = `<vault>/env.sh`.
-
-## Set up the Python helpers
-
-```bash
-cd .obsidian/plugins/echo-meeting/py
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-```
-
-The plugin auto-detects `py/.venv/bin/python`; override in Settings if needed.
-
----
-
-## Capturing far-end audio
-
-A browser/Electron plugin can only open the **microphone**. Your meeting's other participants play through your **speakers/headphones** — so without extra setup, Echo only hears *you*. Pick one option:
-
-### Option A — EchoCapture (recommended)
-
-A native macOS helper that taps system audio directly (no routing tricks). Echo can auto-spawn it.
-
-```bash
-git clone https://github.com/jluo41/echo-capture.git ~/Desktop/EchoCapture
-cd ~/Desktop/EchoCapture
-cargo build --release
-```
-
-Then in **Settings → Echo Meeting**:
-- **System via WebSocket** → on (auto-spawns the helper)
-- **EchoCapture path** → blank uses `~/Desktop/EchoCapture/EchoCapture.app/...` (or point to your build)
-
-First run triggers a macOS **audio-recording permission** prompt — allow it.
-
-### Option B — BlackHole (manual routing)
-
-Free, but requires macOS audio setup:
-
-1. `brew install blackhole-2ch`
-2. **Audio MIDI Setup** → create a **Multi-Output Device** with ✅ your headphones + ✅ BlackHole 2ch (real device first = clock master). Set it as system output during meetings — you hear the call *and* a copy flows to BlackHole.
-3. In **Settings → Echo Meeting**: **Input device** → your mic; **System audio (2nd source)** → BlackHole 2ch. Echo mixes both internally.
-
-Keep your meeting app's (Zoom/Teams) mic = your **normal mic** so you don't echo yourself. Use **headphones** to avoid double audio. Set both BlackHole and your device to **48 kHz** to avoid crackle.
-
----
-
-## Transcription backend
-
-### Option A — OpenAI (easiest)
-
-In **Settings → Echo Meeting**:
-- **STT provider** → `openai`
-- **OpenAI model** → `whisper-1`
-- Ensure `OPENAI_API_KEY` is in `env.sh`.
-
-Works for **batch** mode out of the box. (Live streaming needs a server — see below.)
-
-### Option B — self-hosted Whisper server
-
-For privacy, best quality (large-v3), and **live streaming**. The defaults point at the author's server (`stt.jjluo.com`) which you can't use — run your own and set:
-- **STT provider** → `local`
-- **Batch endpoint** (`sttUrl`) → `https://<your-server>/v1/audio/transcriptions`
-- **Stream endpoint** (`sttStreamUrl`) → `wss://<your-server>/v1/audio/stream`
-
-The server should expose an OpenAI-compatible batch endpoint plus a WebSocket streaming endpoint (first frame = `{"model": "..."}`, emits partials + `is_final` on VAD silence). Models used by the author: `whisper-1`/large-v3 (batch), `whisper-large-v3-turbo` / `azure` (stream).
-
-> **Note:** without your own streaming server, **live mode is unavailable** — but batch (OpenAI) gives you a full transcript + summary after you stop.
-
----
-
-## Usage
-
-1. Open the **Echo Meeting** panel (ribbon mic icon).
-2. Set your capture + backend (above).
-3. Press **record**. In **live** mode, transcript fills the note as you talk; in **batch** mode, you get the full transcript on stop.
-4. **Stop** → Echo (optionally) re-transcribes the full file at best quality → generates **one AI summary** → writes the note + embeds the audio.
-
-**Pre-call checklist**
-- [ ] System output → multi-output (BlackHole) *or* EchoCapture enabled
-- [ ] Echo input → your mic; 2nd source → BlackHole (if using Option B)
-- [ ] Zoom/Teams mic → your normal mic
-- [ ] `AZURE_SPEECH_KEY` in `env.sh` (for live)
-
----
-
-## Settings reference
-
-| Setting | Default | Notes |
-|---|---|---|
-| **Mode** | `batch` | `batch` (transcribe on stop) or `realtime` (live streaming) |
-| **Note folder** | `1-EVENT-SPACE/Meeting` | Where the markdown note is written |
-| **Audio folder** | `_WorkSpace/AssetStore/Recordings` | Where the recording is saved |
-| **File prefix** | `meeting` | Note/audio filename prefix |
-| **STT provider** | `local` | `openai` (cloud) or `local` (your server) |
-| **OpenAI model** | `whisper-1` | provider = openai |
-| **env.sh path** | `<vault>/env.sh` | Sourced for secrets |
-| **Batch STT URL** | `stt.jjluo.com/...` | **change to your server** |
-| **Stream STT URL** | `wss://stt.jjluo.com/...` | **change to your server** |
-| **Stream model** | `whisper-large-v3-turbo` | first WS frame |
-| **Input device** | system mic | your voice |
-| **System (2nd source)** | — | e.g. BlackHole 2ch |
-| **System via WS** | `false` | use EchoCapture helper |
-| **System WS URL** | `ws://127.0.0.1:9123` | EchoCapture stream |
-| **Auto EchoCapture** | `true` | plugin spawns/kills the helper |
-| **Auto by output** | `true` | pick system source from default output |
-| **Diarize** | `true` | Azure speaker split (S1/S2…) |
-| **Re-transcribe** | `true` | full-file re-transcribe after live |
-| **Auto process** | `true` | batch: transcribe + summarize on stop |
-| **Summary model** | `opus` | Claude model for the summary |
-
----
-
-## Development
-
-```bash
-npm run dev     # esbuild watch → main.js
-npm run build   # type-check + production build
-```
-
-Project layout:
-
-```
-main.ts               Obsidian plugin (TypeScript)
-manifest.json         Plugin manifest
-styles.css            Panel styles
-py/echo_transcribe.py Whole-file STT helper (OpenAI)
-py/echo_summarize.py  Transcript → markdown summary
-py/llm_engine/        Vendored LLM transport (Claude SDK / API, Codex OAuth)
-py/requirements.txt   Python deps
-env.sh.example        Secrets template
-```
-
-## Status & roadmap
-
-- ✅ Batch transcription (Whisper large-v3, sensevoice, azure) — verified
-- ✅ Azure live streaming (word-by-word, instant finals) — verified
-- ✅ One-shot Claude summary via `llm_engine`
-- ❌ **Live copilot** — Claude organizing *during* the meeting and reading *your typed notes* (planned)
-- ❌ VAD auto-start/stop; cross-platform capture
-
-## Related
-
-- **[EchoCapture](https://github.com/jluo41/echo-capture)** — the native macOS system-audio helper.
-
-## License
-
-[MIT](LICENSE) © Junjie Luo
+Echo Meeting is forked from [Junjie Luo's original project](https://github.com/jluo41/echo-meeting). See [LICENSE](LICENSE).
